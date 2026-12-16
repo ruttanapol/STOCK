@@ -151,6 +151,12 @@ input.qty:placeholder-shown{border-color:#f0b4ad;background:var(--bad-soft)}
 .dl dd{margin:0}
 @media print{.side,.topbar{display:none}}
 tr.grp td{background:#f2f4f7;font-weight:600}tr.subt td{font-weight:700;background:#fafbfc}
+.inv-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}
+.inv-grid > .card{margin-bottom:0}
+.inv-pvw{overflow:hidden;background:#e9ecf1;border-radius:8px;padding:0}
+.inv-paper{width:794px;min-height:1123px;background:#fff;padding:60px 70px;box-shadow:0 2px 10px rgba(0,0,0,.08)}
+.inv-t th,.inv-t td{padding:4px}.inv-t input{padding:6px 7px}.inv-t td.num{min-width:72px;padding-top:11px}
+@media (max-width:1100px){.inv-grid{grid-template-columns:minmax(0,1fr)}}
 .tag-back{display:inline-block;font-size:11px;font-weight:600;color:#b54708;background:#fff4e5;border-radius:6px;padding:1px 6px;margin-left:4px;white-space:nowrap}
 /* หน้าพิมพ์ในแอป (แทนการเปิดหน้าต่างใหม่ ซึ่งในมือถือ/แอป LINE มักขึ้นหน้าขาว) */
 #pv-wrap{position:fixed;inset:0;z-index:9999;background:#fff;overflow:auto;-webkit-overflow-scrolling:touch}
@@ -744,7 +750,7 @@ async function loadMaster(){
 // ---------- เมนู ----------
 var NAV = [
   ['dash','แดชบอร์ด'], ['stock','สินค้าคงเหลือ'], ['txn','ทำรายการ'], ['req','ใบขอเบิก'], ['docs','ประวัติเอกสาร'],
-  ['products','รายการสินค้า'], ['count','ตรวจนับสต๊อก'], ['report','รายงาน'], ['settings','ตั้งค่า', 'mgr']
+  ['products','รายการสินค้า'], ['count','ตรวจนับสต๊อก'], ['report','รายงาน'], ['invoice','ออกใบกำกับ', 'inv'], ['settings','ตั้งค่า', 'mgr']
 ];
 // พนักงานเห็นแค่ "สินค้าคงเหลือ" (สาขาตัวเอง), "จ่ายออก", "ใบขอเบิก" และ "ตรวจนับสต๊อก"
 var STAFF_PAGES = ['stock', 'txn', 'req', 'count'];
@@ -752,6 +758,7 @@ function canPage(p){
   if (!PAGES[p]) return false;
   if (me && me.role === 'staff') return STAFF_PAGES.indexOf(p) >= 0;
   var n = NAV.find(function(x){ return x[0] === p; });
+  if (n && n[2] === 'inv') return canInvoice();
   return !(n && n[2] && !isMgr());
 }
 function homePage(){ return me && me.role === 'staff' ? 'txn' : 'dash'; }
@@ -2354,6 +2361,236 @@ async function exportMoves(src){
 // ============================================================
 //  ตั้งค่า
 // ============================================================
+// ============================================================
+//  ออกใบกำกับสินค้า / ใบกำกับภาษี (เฉพาะผู้ดูแล และผู้จัดการที่ได้รับอนุญาต)
+//  ข้อมูลบริษัท ลูกค้า และรายการสินค้า+ราคา เก็บในตาราง invoice_data (ใช้ร่วมกันทุกเครื่อง)
+//  ใบที่กำลังกรอกเก็บเป็นฉบับร่างในเครื่อง (ปิดแอปแล้วกลับมาทำต่อได้) · การออกบิลไม่ตัดสต๊อก
+// ============================================================
+function canInvoice(){ return !!me && (me.role === 'admin' || (me.role === 'manager' && !!me.can_invoice)); }
+var INV = {company:{}, customers:[], catalog:[], items:[], cust:{name:'', address:''}, date:'', disc:'', dtype:'baht'};
+function invPad(n){ return (n < 10 ? '0' : '') + n; }
+function invToday(){ var d = new Date(); return invPad(d.getDate()) + '/' + invPad(d.getMonth() + 1) + '/' + (d.getFullYear() + 543); }
+function invSaveDraft(){ try { localStorage.setItem('inv_draft', JSON.stringify({items:INV.items, cust:INV.cust, date:INV.date, disc:INV.disc, dtype:INV.dtype})); } catch(e){} }
+function invLoadDraft(){
+  try { var d = JSON.parse(localStorage.getItem('inv_draft') || 'null');
+    if (d) { INV.items = d.items || []; INV.cust = d.cust || {name:'', address:''}; INV.date = d.date || ''; INV.disc = d.disc || ''; INV.dtype = d.dtype || 'baht'; } } catch(e){}
+}
+async function invPut(key, value){
+  await q(sb.from('invoice_data').upsert({key:key, value:value, updated_at:new Date().toISOString(), updated_by:me.full_name || me.email}));
+}
+// จำนวนเงินเป็นตัวอักษร เช่น 101 = หนึ่งร้อยเอ็ดบาทถ้วน, 1,250.50 = หนึ่งพันสองร้อยห้าสิบบาทห้าสิบสตางค์
+function bahtText(n){
+  n = Math.round(Number(n || 0) * 100) / 100;
+  if (n <= 0) return 'ศูนย์บาทถ้วน';
+  var T = ['', 'หนึ่ง', 'สอง', 'สาม', 'สี่', 'ห้า', 'หก', 'เจ็ด', 'แปด', 'เก้า'], P = ['', 'สิบ', 'ร้อย', 'พัน', 'หมื่น', 'แสน'];
+  function six(s){
+    var r = '', L = s.length;
+    for (var i = 0; i < L; i++) {
+      var d = +s[i], p = L - 1 - i; if (!d) continue;
+      if (p === 1 && d === 1) r += 'สิบ';
+      else if (p === 1 && d === 2) r += 'ยี่สิบ';
+      else if (p === 0 && d === 1 && /[1-9]/.test(s.slice(0, i))) r += 'เอ็ด';
+      else r += T[d] + P[p];
+    }
+    return r;
+  }
+  function conv(s){ s = s.replace(/^0+/, ''); if (!s) return ''; return s.length > 6 ? conv(s.slice(0, -6)) + 'ล้าน' + six(s.slice(-6)) : six(s); }
+  var parts = n.toFixed(2).split('.'), b = conv(parts[0]), st = parts[1] === '00' ? '' : conv(parts[1]);
+  return (b ? b + 'บาท' : '') + (st ? st + 'สตางค์' : 'ถ้วน');
+}
+function invTotals(){
+  var sub = INV.items.reduce(function(s, it){ return s + (Number(it.qty) || 0) * (Number(it.price) || 0); }, 0);
+  var dv = Number(INV.disc) || 0, disc = INV.dtype === 'percent' ? sub * dv / 100 : dv;
+  disc = Math.round(Math.min(Math.max(disc, 0), sub) * 100) / 100;
+  return {sub:sub, disc:disc, net:Math.round((sub - disc) * 100) / 100, dv:dv};
+}
+function invMoney(n){ return Number(n || 0).toLocaleString('th-TH', {minimumFractionDigits:2, maximumFractionDigits:2}); }
+
+// สไตล์เอกสาร: ใช้ทั้งตัวอย่างบนหน้าจอและตอนพิมพ์
+var INV_ROOT = 'font-family:Sarabun,"IBM Plex Sans Thai",Tahoma,sans-serif;color:#000;font-size:13.5px;line-height:1.5;';
+var INV_CSS = '.ivd{' + INV_ROOT + '}' +
+  '.ivd-head{display:flex;justify-content:space-between;gap:16px;margin-bottom:16px;align-items:flex-start}' +
+  '.ivd-co{font-size:16px;font-weight:700;color:#1a1a2e;margin-bottom:4px}.ivd-addr{font-size:13px;color:#444;max-width:300px}' +
+  '.ivd-title{text-align:right;font-size:16px;font-weight:700;color:#1a1a2e;border-bottom:2px solid #1a1a2e;padding-bottom:4px;white-space:nowrap}' +
+  '.ivd-to{background:#f6f6f6;border-radius:6px;padding:10px 14px;margin-bottom:16px;line-height:1.7;-webkit-print-color-adjust:exact;print-color-adjust:exact}' +
+  'table.ivd-t{width:100%;border-collapse:collapse;margin-bottom:8px}' +
+  'table.ivd-t th{padding:7px 5px;text-align:center;font-weight:700;border-top:1.5px solid #000;border-bottom:1.5px solid #000;color:#000;font-size:13.5px}' +
+  'table.ivd-t td{padding:6px 5px;text-align:center;border-bottom:1px solid #e3e3e3;vertical-align:top}' +
+  'table.ivd-t tr:last-child td{border-bottom:1.5px solid #000}table.ivd-t .l{text-align:left}table.ivd-t .r{text-align:right;white-space:nowrap}' +
+  '.ivd-sum{display:flex;justify-content:flex-end;margin-top:10px}.ivd-grid{display:grid;grid-template-columns:200px 120px;gap:5px 10px;text-align:right}' +
+  '.ivd-grid .v{font-weight:600}.ivd-grid .tot{font-size:15px;font-weight:700;padding-top:6px;border-top:1.5px solid #000}' +
+  '.ivd-baht{margin-top:14px;font-weight:700}' +
+  '.ivd-sig{display:flex;justify-content:space-between;gap:20px;margin-top:46px;font-size:13px;page-break-inside:avoid;break-inside:avoid}.ivd-sig > div{width:46%}' +
+  '.ivd-line{margin-top:22px;border-top:1px dashed #999;padding-top:6px}';
+function invDocHtml(){
+  var c = INV.company || {}, t = invTotals();
+  var rows = INV.items.filter(function(it){ return (it.name || '').trim(); });
+  return '<div class="ivd-head"><div><div class="ivd-co">' + esc(c.name) + '</div><div class="ivd-addr">' + esc(c.address) + '</div>' +
+      '<div>เลขผู้เสียภาษี: ' + esc(c.taxid) + '</div><div>โทร: ' + esc(c.phone) + '</div></div>' +
+      '<div style="text-align:right"><div class="ivd-title">ใบกำกับสินค้า / ใบกำกับภาษี</div><div style="margin-top:8px">วันที่ <b>' + esc(INV.date) + '</b></div></div></div>' +
+    '<div class="ivd-to"><div style="font-weight:700">ผู้ซื้อ / Ship To</div><div>' + esc(INV.cust.name) + '</div><div style="color:#555">' + esc(INV.cust.address) + '</div></div>' +
+    '<table class="ivd-t"><thead><tr><th class="l" style="width:6%">#</th><th class="l" style="width:36%">ชื่อสินค้า</th><th style="width:12%">หน่วย</th><th style="width:11%">จำนวน</th><th class="r" style="width:16%">ราคา/หน่วย</th><th class="r" style="width:19%">จำนวนเงิน</th></tr></thead><tbody>' +
+    (rows.length ? rows.map(function(it, i){
+      var amt = (Number(it.qty) || 0) * (Number(it.price) || 0);
+      return '<tr><td class="l">' + (i + 1) + '</td><td class="l">' + esc(it.name) + '</td><td>' + esc(it.unit) + '</td><td>' + (Number(it.qty) ? num(it.qty) : '') +
+        '</td><td class="r">' + (Number(it.price) ? invMoney(it.price) : '') + '</td><td class="r">' + (amt ? invMoney(amt) : '') + '</td></tr>';
+    }).join('') : '<tr><td colspan="6" style="color:#999;padding:18px">ยังไม่มีรายการ</td></tr>') + '</tbody></table>' +
+    '<div class="ivd-sum"><div class="ivd-grid"><div>รวมเงิน</div><div class="v">' + invMoney(t.sub) + '</div>' +
+      (t.disc > 0 ? '<div>ส่วนลดท้ายบิล' + (INV.dtype === 'percent' ? ' (' + t.dv + '%)' : '') + '</div><div class="v">-' + invMoney(t.disc) + '</div>' : '') +
+      '<div style="font-size:12px;color:#888">ภาษีมูลค่าเพิ่ม (VAT)</div><div style="font-size:12px;color:#888">-</div>' +
+      '<div class="tot">รวมทั้งสิ้น</div><div class="tot">' + invMoney(t.net) + '</div></div></div>' +
+    '<div class="ivd-baht">(' + bahtText(t.net) + ')</div>' +
+    '<div class="ivd-sig"><div><div style="color:#555">ได้รับสินค้าตามรายการด้านบนนี้ไว้ถูกต้องและอยู่ในสภาพเรียบร้อยทุกประการ</div><div class="ivd-line">ผู้รับสินค้า _________________ วันที่ ___/___/____</div></div>' +
+      '<div style="text-align:center"><div style="color:#555">ในนาม ' + esc(c.name) + '</div><div class="ivd-line">ผู้รับมอบอำนาจ _______________________</div></div></div>';
+}
+function invPreview(){
+  if (!$('inv-pv')) return;
+  $('inv-pv').innerHTML = '<div class="ivd">' + invDocHtml() + '</div>';
+  var t = invTotals();
+  if ($('inv-tot')) $('inv-tot').textContent = invMoney(t.net) + ' บาท';
+  invFit(); invSaveDraft();
+}
+function invFit(){   // ย่อกระดาษ A4 ให้พอดีจอ (มือถือ)
+  var w = $('inv-pvw'), p = $('inv-pv'); if (!w || !p) return;
+  p.style.zoom = Math.min(1, (w.clientWidth - 2) / 794);
+}
+
+PAGES.invoice = async function(){
+  invLoadDraft();
+  if (!INV.date) INV.date = invToday();
+  page('<style>' + INV_CSS + '</style><div class="ph"><h1>ออกใบกำกับสินค้า / ใบกำกับภาษี</h1><div class="row"><button class="btn" onclick="invCatalog()">รายการสินค้า & ราคา</button><button class="btn" onclick="invCompany()">ข้อมูลบริษัท</button></div></div>' +
+    '<div class="inv-grid"><div class="card" id="inv-form"><p class="sub">กำลังโหลด...</p></div>' +
+    '<div class="card"><div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px"><h3 style="margin:0">ตัวอย่างเอกสาร</h3>' +
+    '<button class="btn pri" onclick="invPrint()">พิมพ์ / บันทึก PDF</button></div><div class="inv-pvw" id="inv-pvw"><div class="inv-paper" id="inv-pv"></div></div></div></div>');
+  var rows;
+  try { rows = await q(sb.from('invoice_data').select('key,value')); }
+  catch(e){ if ($('inv-form')) $h('inv-form').innerHTML = '<p class="hint">ยังไม่ได้ติดตั้งส่วนออกบิล — ผู้ดูแลต้องรันไฟล์ update_invoice.sql ใน Supabase ก่อน</p>'; return; }
+  if (curPage !== 'invoice') return;
+  rows.forEach(function(r){ INV[r.key] = r.value; });
+  INV.customers = INV.customers || []; INV.catalog = INV.catalog || []; INV.company = INV.company || {};
+  if (!INV.cust.name && INV.customers[0]) INV.cust = {name:INV.customers[0].name, address:INV.customers[0].address};
+  if (!INV.items.length) INV.items = [{name:'', unit:'', qty:'', price:''}];
+  invRenderForm(); invPreview();
+  window.onresize = function(){ if (curPage === 'invoice') invFit(); };
+};
+function invShort(n){ return String(n || '').replace('ที่อยู่ผู้จัดซื้อ ', '').replace('8 เซียนซุปหม่าล่าชั่งขีด ', '').replace('8 เซียนซุปหม่าล่า ', ''); }
+function invRenderForm(){
+  var units = {}; INV.catalog.forEach(function(p){ if (p.unit) units[p.unit] = 1; });
+  ['ถุง','กิโลกรัม','แกลลอน','ขวด','ถัง','ลัง','ชิ้น','แพ็ค','กระปุก'].forEach(function(u){ units[u] = 1; });
+  $h('inv-form').innerHTML =
+    '<datalist id="inv-cat">' + INV.catalog.map(function(p){ return '<option value="' + esc(p.name) + '">' + esc(p.unit) + ' · ' + invMoney(p.price) + ' บาท</option>'; }).join('') + '</datalist>' +
+    '<datalist id="inv-units">' + Object.keys(units).map(function(u){ return '<option value="' + esc(u) + '">'; }).join('') + '</datalist>' +
+    '<h3>ลูกค้า / สาขา</h3><div class="chips" style="margin-bottom:10px">' + INV.customers.map(function(c, i){
+      var on = c.name === INV.cust.name;
+      return '<span class="chip"' + (on ? ' style="border-color:var(--pri);background:var(--pri-soft)"' : '') + '><a style="cursor:pointer;text-decoration:none;color:inherit" title="' + esc(c.name) + '" onclick="invPickCust(' + i + ')">' + esc(invShort(c.name)) + '</a>' +
+        '<button class="x" title="ลบออกจากรายการ" onclick="invDelCust(' + i + ')">×</button></span>';
+    }).join('') + '</div>' +
+    '<div class="row"><label class="f grow">ชื่อลูกค้า / สาขา <input id="inv-cn" value="' + esc(INV.cust.name) + '"></label><label class="f" style="width:140px">วันที่ <input id="inv-date" value="' + esc(INV.date) + '"></label></div>' +
+    '<label class="f" style="margin-top:10px">ที่อยู่ลูกค้า <textarea id="inv-ca" rows="2">' + esc(INV.cust.address) + '</textarea></label>' +
+    '<div class="row end" style="margin-top:8px"><button class="btn sm" onclick="invSaveCust()">บันทึกลูกค้านี้ไว้ในรายการ</button></div>' +
+    '<h3 style="margin-top:16px">รายการสินค้า <span class="sub">(พิมพ์หรือเลือกจากรายการ ราคาจะขึ้นเอง)</span></h3>' +
+    '<div class="tbl-wrap"><table class="inv-t"><tr><th>ชื่อสินค้า</th><th>หน่วย</th><th class="num">จำนวน</th><th class="num">ราคา</th><th class="num">รวม</th><th></th></tr><tbody id="inv-rows"></tbody></table></div>' +
+    '<div class="row" style="margin-top:10px"><button class="btn" onclick="invAddRow()">+ เพิ่มแถว</button><button class="btn danger" onclick="invClear()">ล้างทั้งหมด</button></div>' +
+    '<div class="row" style="margin-top:14px"><label class="f">ส่วนลดท้ายบิล <input id="inv-disc" type="number" min="0" step="0.01" inputmode="decimal" placeholder="ว่าง = ไม่มี" value="' + esc(INV.disc) + '" style="width:150px"></label>' +
+    '<label class="f">&nbsp;<select id="inv-dt"><option value="baht"' + (INV.dtype === 'baht' ? ' selected' : '') + '>บาท</option><option value="percent"' + (INV.dtype === 'percent' ? ' selected' : '') + '>%</option></select></label>' +
+    '<div class="grow" style="text-align:right"><div class="sub">รวมทั้งสิ้น</div><div style="font-size:22px;font-weight:700" id="inv-tot"></div></div></div>';
+  $('inv-cn').oninput = function(){ INV.cust.name = this.value; invPreview(); };
+  $('inv-ca').oninput = function(){ INV.cust.address = this.value; invPreview(); };
+  $('inv-date').oninput = function(){ INV.date = this.value; invPreview(); };
+  $('inv-disc').oninput = function(){ INV.disc = this.value; invPreview(); };
+  $('inv-dt').onchange = function(){ INV.dtype = this.value; invPreview(); };
+  invRenderRows(); invPreview();
+}
+function invRenderRows(focusLast){
+  $h('inv-rows').innerHTML = INV.items.map(function(it, i){
+    var amt = (Number(it.qty) || 0) * (Number(it.price) || 0);
+    return '<tr><td><input list="inv-cat" value="' + esc(it.name) + '" placeholder="ชื่อสินค้า" style="min-width:110px;width:100%" oninput="invSet(' + i + ',\'name\',this.value)" onchange="invPickName(' + i + ',this.value)"></td>' +
+      '<td><input list="inv-units" value="' + esc(it.unit) + '" style="width:72px" oninput="invSet(' + i + ',\'unit\',this.value)"></td>' +
+      '<td><input type="number" min="0" step="any" inputmode="decimal" value="' + esc(it.qty) + '" style="width:62px;text-align:right" oninput="invSet(' + i + ',\'qty\',this.value)"></td>' +
+      '<td><input type="number" min="0" step="any" inputmode="decimal" value="' + esc(it.price) + '" style="width:80px;text-align:right" oninput="invSet(' + i + ',\'price\',this.value)"></td>' +
+      '<td class="num" id="inv-a' + i + '">' + (amt ? invMoney(amt) : '') + '</td><td><button class="x" title="ลบแถว" onclick="invDelRow(' + i + ')">×</button></td></tr>';
+  }).join('');
+  if (focusLast) { var ins = $('inv-rows').querySelectorAll('tr:last-child input'); if (ins[0]) ins[0].focus(); }
+}
+function invSet(i, f, v){
+  INV.items[i][f] = v;
+  var it = INV.items[i], amt = (Number(it.qty) || 0) * (Number(it.price) || 0);
+  if ($('inv-a' + i)) $('inv-a' + i).textContent = amt ? invMoney(amt) : '';
+  invPreview();
+}
+function invPickName(i, v){   // เลือกชื่อจากรายการ -> ใส่หน่วยและราคาให้
+  var hit = INV.catalog.find(function(p){ return p.name === String(v).trim(); });
+  if (!hit) return;
+  INV.items[i].unit = hit.unit; INV.items[i].price = hit.price;
+  var tr = $('inv-rows').rows[i];   // แก้เฉพาะแถวนี้ (ไม่วาดตารางใหม่ระหว่างที่ช่องกำลังถูกแก้)
+  if (tr) { var ins = tr.querySelectorAll('input'); ins[1].value = hit.unit; ins[3].value = hit.price; setTimeout(function(){ ins[2].focus(); }, 0); }
+  invSet(i, 'price', hit.price);
+}
+function invAddRow(){ INV.items.push({name:'', unit:'', qty:'', price:''}); invRenderRows(true); invPreview(); }
+function invDelRow(i){ INV.items.splice(i, 1); if (!INV.items.length) INV.items.push({name:'', unit:'', qty:'', price:''}); invRenderRows(); invPreview(); }
+function invClear(){
+  if (!confirm('ล้างรายการสินค้าทั้งหมด และเริ่มใบใหม่?')) return;
+  INV.items = [{name:'', unit:'', qty:'', price:''}]; INV.disc = ''; INV.date = invToday();
+  invRenderForm(); invPreview();
+}
+function invPickCust(i){ var c = INV.customers[i]; INV.cust = {name:c.name, address:c.address}; invRenderForm(); invPreview(); }
+async function invSaveCust(){
+  var c = {name:INV.cust.name.trim(), address:INV.cust.address.trim()};
+  if (!c.name) return toast('กรอกชื่อลูกค้าก่อน', 'bad');
+  var list = INV.customers.slice(), k = list.findIndex(function(x){ return x.name === c.name; });
+  if (k >= 0) list[k] = c; else list.push(c);
+  await busy(async function(){ await invPut('customers', list); INV.customers = list; invRenderForm(); toast(k >= 0 ? 'อัปเดตที่อยู่ลูกค้าแล้ว' : 'เพิ่มลูกค้าในรายการแล้ว'); });
+}
+async function invDelCust(i){
+  var c = INV.customers[i]; if (!confirm('ลบ "' + c.name + '" ออกจากรายการลูกค้า?')) return;
+  var list = INV.customers.filter(function(_, j){ return j !== i; });
+  await busy(async function(){ await invPut('customers', list); INV.customers = list; invRenderForm(); toast('ลบแล้ว'); });
+}
+function invCompany(){
+  var c = INV.company || {};
+  openModal('<h2>ข้อมูลบริษัท (หัวเอกสาร)</h2>' +
+    '<label class="f">ชื่อบริษัท <input id="ic-n" value="' + esc(c.name) + '"></label>' +
+    '<label class="f" style="margin-top:10px">ที่อยู่ <textarea id="ic-a" rows="2">' + esc(c.address) + '</textarea></label>' +
+    '<div class="row" style="margin-top:10px"><label class="f grow">เลขประจำตัวผู้เสียภาษี <input id="ic-t" value="' + esc(c.taxid) + '"></label><label class="f grow">โทรศัพท์ <input id="ic-p" value="' + esc(c.phone) + '"></label></div>' +
+    '<div class="row end"><button class="btn" onclick="closeModal()">ยกเลิก</button><button class="btn pri" onclick="invSaveCompany()">บันทึก</button></div>');
+}
+async function invSaveCompany(){
+  var c = {name:$('ic-n').value.trim(), address:$('ic-a').value.trim(), taxid:$('ic-t').value.trim(), phone:$('ic-p').value.trim()};
+  if (!c.name) return toast('กรอกชื่อบริษัท', 'bad');
+  await busy(async function(){ await invPut('company', c); INV.company = c; closeModal(); invPreview(); toast('บันทึกข้อมูลบริษัทแล้ว'); });
+}
+var INV_CAT_EDIT = [];
+function invCatalog(){
+  INV_CAT_EDIT = INV.catalog.map(function(p){ return {name:p.name, unit:p.unit, price:p.price}; });
+  openModal('<h2>รายการสินค้า & ราคา (สำหรับออกบิล)</h2><p class="sub" style="margin-top:-6px">ใช้เติมหน่วยและราคาอัตโนมัติตอนเลือกชื่อสินค้า · แยกจากรายการสินค้าในสต๊อก</p>' +
+    '<div class="tbl-wrap" style="max-height:55vh;overflow:auto"><table><tr><th>ชื่อสินค้า</th><th>หน่วย</th><th class="num">ราคา</th><th></th></tr><tbody id="icat"></tbody></table></div>' +
+    '<div class="row end"><button class="btn" onclick="invCatAdd()" style="margin-right:auto">+ เพิ่มสินค้า</button><button class="btn" onclick="closeModal()">ยกเลิก</button><button class="btn pri" onclick="invCatSave()">บันทึก</button></div>', true);
+  invCatRows();
+}
+function invCatRows(){
+  $h('icat').innerHTML = INV_CAT_EDIT.map(function(p, i){
+    return '<tr><td><input value="' + esc(p.name) + '" style="width:100%;min-width:160px" oninput="INV_CAT_EDIT[' + i + '].name=this.value"></td>' +
+      '<td><input list="inv-units" value="' + esc(p.unit) + '" style="width:100px" oninput="INV_CAT_EDIT[' + i + '].unit=this.value"></td>' +
+      '<td><input type="number" min="0" step="any" value="' + esc(p.price) + '" style="width:110px;text-align:right" oninput="INV_CAT_EDIT[' + i + '].price=this.value"></td>' +
+      '<td><button class="x" onclick="INV_CAT_EDIT.splice(' + i + ',1);invCatRows()">×</button></td></tr>';
+  }).join('') || '<tr><td colspan="4" class="empty">ยังไม่มีรายการ</td></tr>';
+}
+function invCatAdd(){ INV_CAT_EDIT.push({name:'', unit:'', price:''}); invCatRows(); var r = $('icat').querySelectorAll('tr:last-child input')[0]; if (r) r.focus(); }
+async function invCatSave(){
+  var list = INV_CAT_EDIT.map(function(p){ return {name:String(p.name || '').trim(), unit:String(p.unit || '').trim(), price:Number(p.price) || 0}; }).filter(function(p){ return p.name; });
+  var seen = {}, dup = list.find(function(p){ if (seen[p.name]) return true; seen[p.name] = 1; });
+  if (dup) return toast('ชื่อซ้ำ: ' + dup.name, 'bad');
+  await busy(async function(){ await invPut('catalog', list); INV.catalog = list; closeModal(); invRenderForm(); invPreview(); toast('บันทึกรายการสินค้า ' + list.length + ' รายการ'); });
+}
+function invPrint(){
+  var rows = INV.items.filter(function(it){ return (it.name || '').trim(); });
+  if (!rows.length) return toast('ยังไม่มีรายการสินค้า', 'bad');
+  var w = printWin();
+  w.document.write('<!doctype html><html><head><meta charset="utf-8"><title>ใบกำกับสินค้า ' + esc(invShort(INV.cust.name)) + ' ' + esc(INV.date) + '</title><style>' +
+    'body{margin:0;padding:16px;background:#fff;' + INV_ROOT + '}' + INV_CSS + '@page{size:A4;margin:14mm 16mm}@media print{body{padding:0}}</style></head><body>' + invDocHtml() + '</body></html>');
+  w.document.close();
+}
+
 PAGES.settings = async function(){
   if (!isMgr()) return page('<p>เฉพาะผู้จัดการขึ้นไป</p>');
   await loadMaster();
@@ -2433,11 +2670,12 @@ async function backupAll(){
 var EXTRA = {};   // profile_id -> [branch_id]
 async function loadUsers(){
   var users = await q(sb.from('profiles').select('*').order('created_at'));
+  var invCol = users.length && ('can_invoice' in users[0]);   // มีคอลัมน์หลังรัน update_invoice.sql
   EXTRA = {}; var extraOk = true;
   try { (await q(sb.from('profile_branches').select('profile_id,branch_id'))).forEach(function(r){ (EXTRA[r.profile_id] = EXTRA[r.profile_id] || []).push(r.branch_id); }); }
   catch(e){ extraOk = false; }
   var bo = function(v){ return '<option value="">— ทุกสาขา (เฉพาะผู้ดูแล) —</option>' + S.branches.map(function(b){ return '<option value="' + b.id + '"' + (b.id === v ? ' selected' : '') + '>' + esc(b.name) + '</option>'; }).join(''); };
-  $h('u-res').innerHTML = '<table><tr><th>ผู้ใช้</th><th>บทบาท</th><th>สาขาหลัก</th><th>สาขาเพิ่มเติม</th><th>อนุมัติ</th><th></th></tr>' + users.map(function(u){
+  $h('u-res').innerHTML = '<table><tr><th>ผู้ใช้</th><th>บทบาท</th><th>สาขาหลัก</th><th>สาขาเพิ่มเติม</th><th>อนุมัติ</th>' + (invCol ? '<th title="ผู้จัดการที่ติ๊กจะเห็นเมนู ออกใบกำกับ">ออกบิล</th>' : '') + '<th></th></tr>' + users.map(function(u){
     var ex = (EXTRA[u.id] || []).map(function(id){ return esc(bname(id)); }).join(', ');
     var self = u.id === me.id;
     return '<tr><td><b>' + esc(u.full_name || '-') + '</b><div class="sub">' + esc(u.email) + '</div></td>' +
@@ -2446,6 +2684,7 @@ async function loadUsers(){
       '<td>' + (u.role === 'admin' ? '<span class="sub">ทุกสาขาอยู่แล้ว</span>' : !extraOk ? '<span class="sub">รัน update_multi_branch.sql ก่อน</span>' :
         '<span class="sub">' + (ex || '-') + '</span> <button class="btn sm" onclick="editExtra(\'' + u.id + '\')">เลือกสาขา</button>') + '</td>' +
       '<td><input type="checkbox" id="ua-' + u.id + '"' + (u.active ? ' checked' : '') + (self ? ' disabled' : '') + '>' + (u.active ? '' : ' <span class="b b-ADJUST">รออนุมัติ</span>') + '</td>' +
+      (invCol ? '<td>' + (u.role === 'admin' ? '<span class="sub">ได้เสมอ</span>' : '<input type="checkbox" id="ui-' + u.id + '"' + (u.can_invoice ? ' checked' : '') + ' title="ใช้ได้เฉพาะบทบาทผู้จัดการ">') + '</td>' : '') +
       '<td style="white-space:nowrap"><button class="btn sm" onclick="saveUser(\'' + u.id + '\')">บันทึก</button> ' +
         (self ? '' : '<button class="btn sm" onclick="adminSetPass(\'' + u.id + '\',\'' + esc(u.full_name || u.email).replace(/'/g, '') + '\')">ตั้งรหัสผ่าน</button>') + '</td></tr>';
   }).join('') + '</table>';
@@ -2480,7 +2719,9 @@ async function saveUser(id){
   var role = $('ur-' + id).value, br = $('ub-' + id).value ? Number($('ub-' + id).value) : null, act = $('ua-' + id).checked;
   if (role !== 'admin' && !br && act) return toast('ผู้จัดการและพนักงานต้องกำหนดสาขา', 'bad');
   await busy(async function(){
-    await q(sb.from('profiles').update({role:role, branch_id:br, active:act}).eq('id', id));
+    var upd = {role:role, branch_id:br, active:act};
+    if ($('ui-' + id)) { upd.can_invoice = $('ui-' + id).checked; if (upd.can_invoice && role === 'staff') return toast('สิทธิ์ออกบิลใช้ได้กับผู้จัดการเท่านั้น', 'bad'); }
+    await q(sb.from('profiles').update(upd).eq('id', id));
     toast('บันทึกผู้ใช้แล้ว'); await loadUsers();
     if (id === me.id) { me.branch_id = br; buildNav(); }
   });
