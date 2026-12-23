@@ -157,6 +157,8 @@ tr.grp td{background:#f2f4f7;font-weight:600}tr.subt td{font-weight:700;backgrou
 .inv-paper{width:794px;min-height:1123px;background:#fff;padding:60px 70px;box-shadow:0 2px 10px rgba(0,0,0,.08)}
 .inv-t th,.inv-t td{padding:4px}.inv-t input{padding:6px 7px}.inv-t td.num{min-width:72px;padding-top:11px}
 @media (max-width:1100px){.inv-grid{grid-template-columns:minmax(0,1fr)}}
+.inv-banner{background:#f2f4f7;border-radius:8px;padding:8px 12px;margin-bottom:12px;font-size:14px}.inv-banner.edit{background:#fff4e5;color:#7a3e00}
+.inv-rev{border:1px solid var(--line,#e4e7ec);border-radius:10px;padding:10px 12px;margin-bottom:10px}.inv-ch{margin:8px 0 0;padding-left:18px;font-size:14px;line-height:1.7}
 .tag-back{display:inline-block;font-size:11px;font-weight:600;color:#b54708;background:#fff4e5;border-radius:6px;padding:1px 6px;margin-left:4px;white-space:nowrap}
 /* หน้าพิมพ์ในแอป (แทนการเปิดหน้าต่างใหม่ ซึ่งในมือถือ/แอป LINE มักขึ้นหน้าขาว) */
 #pv-wrap{position:fixed;inset:0;z-index:9999;background:#fff;overflow:auto;-webkit-overflow-scrolling:touch}
@@ -2367,13 +2369,16 @@ async function exportMoves(src){
 //  ใบที่กำลังกรอกเก็บเป็นฉบับร่างในเครื่อง (ปิดแอปแล้วกลับมาทำต่อได้) · การออกบิลไม่ตัดสต๊อก
 // ============================================================
 function canInvoice(){ return !!me && (me.role === 'admin' || (me.role === 'manager' && !!me.can_invoice)); }
-var INV = {company:{}, customers:[], catalog:[], items:[], cust:{name:'', address:''}, date:'', disc:'', dtype:'baht'};
+var INV = {company:{}, customers:[], catalog:[], items:[], cust:{name:'', address:''}, date:'', disc:'', dtype:'baht',
+  editId:null, editNo:'', editVer:0, docCompany:null, saved:'', view:'edit'};   // editId = กำลังแก้ใบเดิมในประวัติ
 function invPad(n){ return (n < 10 ? '0' : '') + n; }
 function invToday(){ var d = new Date(); return invPad(d.getDate()) + '/' + invPad(d.getMonth() + 1) + '/' + (d.getFullYear() + 543); }
-function invSaveDraft(){ try { localStorage.setItem('inv_draft', JSON.stringify({items:INV.items, cust:INV.cust, date:INV.date, disc:INV.disc, dtype:INV.dtype})); } catch(e){} }
+function invSaveDraft(){ try { localStorage.setItem('inv_draft', JSON.stringify({items:INV.items, cust:INV.cust, date:INV.date, disc:INV.disc, dtype:INV.dtype,
+  editId:INV.editId, editNo:INV.editNo, editVer:INV.editVer, docCompany:INV.docCompany, saved:INV.saved})); } catch(e){} }
 function invLoadDraft(){
   try { var d = JSON.parse(localStorage.getItem('inv_draft') || 'null');
-    if (d) { INV.items = d.items || []; INV.cust = d.cust || {name:'', address:''}; INV.date = d.date || ''; INV.disc = d.disc || ''; INV.dtype = d.dtype || 'baht'; } } catch(e){}
+    if (d) { INV.items = d.items || []; INV.cust = d.cust || {name:'', address:''}; INV.date = d.date || ''; INV.disc = d.disc || ''; INV.dtype = d.dtype || 'baht';
+      INV.editId = d.editId || null; INV.editNo = d.editNo || ''; INV.editVer = d.editVer || 0; INV.docCompany = d.docCompany || null; INV.saved = d.saved || ''; } } catch(e){}
 }
 async function invPut(key, value){
   await q(sb.from('invoice_data').upsert({key:key, value:value, updated_at:new Date().toISOString(), updated_by:me.full_name || me.email}));
@@ -2398,9 +2403,10 @@ function bahtText(n){
   var parts = n.toFixed(2).split('.'), b = conv(parts[0]), st = parts[1] === '00' ? '' : conv(parts[1]);
   return (b ? b + 'บาท' : '') + (st ? st + 'สตางค์' : 'ถ้วน');
 }
-function invTotals(){
-  var sub = INV.items.reduce(function(s, it){ return s + (Number(it.qty) || 0) * (Number(it.price) || 0); }, 0);
-  var dv = Number(INV.disc) || 0, disc = INV.dtype === 'percent' ? sub * dv / 100 : dv;
+function invTotals(){ return invTotalsOf(INV.items, INV.disc, INV.dtype); }
+function invTotalsOf(items, discv, dtype){
+  var sub = (items || []).reduce(function(s, it){ return s + Math.round((Number(it.qty) || 0) * (Number(it.price) || 0) * 100) / 100; }, 0);
+  var dv = Number(discv) || 0, disc = dtype === 'percent' ? sub * dv / 100 : dv;
   disc = Math.round(Math.min(Math.max(disc, 0), sub) * 100) / 100;
   return {sub:sub, disc:disc, net:Math.round((sub - disc) * 100) / 100, dv:dv};
 }
@@ -2422,13 +2428,25 @@ var INV_CSS = '.ivd{' + INV_ROOT + '}' +
   '.ivd-baht{margin-top:14px;font-weight:700}' +
   '.ivd-sig{display:flex;justify-content:space-between;gap:20px;margin-top:46px;font-size:13px;page-break-inside:avoid;break-inside:avoid}.ivd-sig > div{width:46%}' +
   '.ivd-line{margin-top:22px;border-top:1px dashed #999;padding-top:6px}';
-function invDocHtml(){
-  var c = INV.company || {}, t = invTotals();
-  var rows = INV.items.filter(function(it){ return (it.name || '').trim(); });
+// ข้อมูลใบปัจจุบันในรูปแบบเดียวกับที่บันทึกในประวัติ
+function invCurrentData(){
+  return {inv_no:INV.editNo, inv_date:INV.date, customer_name:INV.cust.name, customer_address:INV.cust.address,
+    company:INV.docCompany || INV.company, disc_value:INV.disc, disc_type:INV.dtype,
+    items:INV.items.filter(function(it){ return String(it.name || '').trim(); }).map(function(it){
+      return {name:String(it.name).trim(), unit:String(it.unit || '').trim(), qty:Number(it.qty) || 0, price:Number(it.price) || 0}; })};
+}
+function invKey(d){   // ใช้เทียบว่ามีการเปลี่ยนแปลงหลังบันทึกหรือไม่
+  return JSON.stringify([String(d.inv_date || '').trim(), String(d.customer_name || '').trim(), String(d.customer_address || '').trim(),
+    (d.items || []).map(function(it){ return [it.name, it.unit, Number(it.qty) || 0, Number(it.price) || 0]; }), Number(d.disc_value) || 0, d.disc_type === 'percent' ? 'percent' : 'baht']);
+}
+function invDocHtml(){ return invDocFrom(invCurrentData()); }
+function invDocFrom(d){
+  var c = d.company || {}, t = invTotalsOf(d.items, d.disc_value, d.disc_type), dtype = d.disc_type;
+  var rows = d.items || [];
   return '<div class="ivd-head"><div><div class="ivd-co">' + esc(c.name) + '</div><div class="ivd-addr">' + esc(c.address) + '</div>' +
       '<div>เลขผู้เสียภาษี: ' + esc(c.taxid) + '</div><div>โทร: ' + esc(c.phone) + '</div></div>' +
-      '<div style="text-align:right"><div class="ivd-title">ใบกำกับสินค้า / ใบกำกับภาษี</div><div style="margin-top:8px">วันที่ <b>' + esc(INV.date) + '</b></div></div></div>' +
-    '<div class="ivd-to"><div style="font-weight:700">ผู้ซื้อ / Ship To</div><div>' + esc(INV.cust.name) + '</div><div style="color:#555">' + esc(INV.cust.address) + '</div></div>' +
+      '<div style="text-align:right"><div class="ivd-title">ใบกำกับสินค้า / ใบกำกับภาษี</div><div style="margin-top:8px">วันที่ <b>' + esc(d.inv_date) + '</b></div>' + (d.inv_no ? '<div>เลขที่ <b>' + esc(d.inv_no) + '</b></div>' : '') + '</div></div>' +
+    '<div class="ivd-to"><div style="font-weight:700">ผู้ซื้อ / Ship To</div><div>' + esc(d.customer_name) + '</div><div style="color:#555">' + esc(d.customer_address) + '</div></div>' +
     '<table class="ivd-t"><thead><tr><th class="l" style="width:6%">#</th><th class="l" style="width:36%">ชื่อสินค้า</th><th style="width:12%">หน่วย</th><th style="width:11%">จำนวน</th><th class="r" style="width:16%">ราคา/หน่วย</th><th class="r" style="width:19%">จำนวนเงิน</th></tr></thead><tbody>' +
     (rows.length ? rows.map(function(it, i){
       var amt = (Number(it.qty) || 0) * (Number(it.price) || 0);
@@ -2436,7 +2454,7 @@ function invDocHtml(){
         '</td><td class="r">' + (Number(it.price) ? invMoney(it.price) : '') + '</td><td class="r">' + (amt ? invMoney(amt) : '') + '</td></tr>';
     }).join('') : '<tr><td colspan="6" style="color:#999;padding:18px">ยังไม่มีรายการ</td></tr>') + '</tbody></table>' +
     '<div class="ivd-sum"><div class="ivd-grid"><div>รวมเงิน</div><div class="v">' + invMoney(t.sub) + '</div>' +
-      (t.disc > 0 ? '<div>ส่วนลดท้ายบิล' + (INV.dtype === 'percent' ? ' (' + t.dv + '%)' : '') + '</div><div class="v">-' + invMoney(t.disc) + '</div>' : '') +
+      (t.disc > 0 ? '<div>ส่วนลดท้ายบิล' + (dtype === 'percent' ? ' (' + t.dv + '%)' : '') + '</div><div class="v">-' + invMoney(t.disc) + '</div>' : '') +
       '<div style="font-size:12px;color:#888">ภาษีมูลค่าเพิ่ม (VAT)</div><div style="font-size:12px;color:#888">-</div>' +
       '<div class="tot">รวมทั้งสิ้น</div><div class="tot">' + invMoney(t.net) + '</div></div></div>' +
     '<div class="ivd-baht">(' + bahtText(t.net) + ')</div>' +
@@ -2458,10 +2476,11 @@ function invFit(){   // ย่อกระดาษ A4 ให้พอดีจ�
 PAGES.invoice = async function(){
   invLoadDraft();
   if (!INV.date) INV.date = invToday();
-  page('<style>' + INV_CSS + '</style><div class="ph"><h1>ออกใบกำกับสินค้า / ใบกำกับภาษี</h1><div class="row"><button class="btn" onclick="invCatalog()">รายการสินค้า & ราคา</button><button class="btn" onclick="invCompany()">ข้อมูลบริษัท</button></div></div>' +
-    '<div class="inv-grid"><div class="card" id="inv-form"><p class="sub">กำลังโหลด...</p></div>' +
+  page('<style>' + INV_CSS + '</style><div class="ph"><h1>ออกใบกำกับสินค้า / ใบกำกับภาษี</h1><div class="row"><button class="btn" id="inv-tab-edit" onclick="invShowEditor()">ใบกำกับ</button><button class="btn" id="inv-tab-hist" onclick="invShowHistory()">ประวัติใบกำกับ</button>' +
+    '<button class="btn" onclick="invCatalog()">รายการสินค้า & ราคา</button><button class="btn" onclick="invCompany()">ข้อมูลบริษัท</button></div></div>' +
+    '<div id="inv-hist" style="display:none"></div><div class="inv-grid" id="inv-edit"><div class="card" id="inv-form"><p class="sub">กำลังโหลด...</p></div>' +
     '<div class="card"><div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px"><h3 style="margin:0">ตัวอย่างเอกสาร</h3>' +
-    '<button class="btn pri" onclick="invPrint()">พิมพ์ / บันทึก PDF</button></div><div class="inv-pvw" id="inv-pvw"><div class="inv-paper" id="inv-pv"></div></div></div></div>');
+    '<div class="row"><button class="btn" onclick="invSave()">บันทึก</button><button class="btn pri" onclick="invPrint()">พิมพ์ / บันทึก PDF</button></div></div><div class="inv-pvw" id="inv-pvw"><div class="inv-paper" id="inv-pv"></div></div></div></div>');
   var rows;
   try { rows = await q(sb.from('invoice_data').select('key,value')); }
   catch(e){ if ($('inv-form')) $h('inv-form').innerHTML = '<p class="hint">ยังไม่ได้ติดตั้งส่วนออกบิล — ผู้ดูแลต้องรันไฟล์ update_invoice.sql ใน Supabase ก่อน</p>'; return; }
@@ -2471,6 +2490,7 @@ PAGES.invoice = async function(){
   if (!INV.cust.name && INV.customers[0]) INV.cust = {name:INV.customers[0].name, address:INV.customers[0].address};
   if (!INV.items.length) INV.items = [{name:'', unit:'', qty:'', price:''}];
   invRenderForm(); invPreview();
+  if (INV.view === 'hist') invShowHistory(); else invShowEditor();
   window.onresize = function(){ if (curPage === 'invoice') invFit(); };
 };
 function invShort(n){ return String(n || '').replace('ที่อยู่ผู้จัดซื้อ ', '').replace('8 เซียนซุปหม่าล่าชั่งขีด ', '').replace('8 เซียนซุปหม่าล่า ', ''); }
@@ -2480,7 +2500,7 @@ function invRenderForm(){
   $h('inv-form').innerHTML =
     '<datalist id="inv-cat">' + INV.catalog.map(function(p){ return '<option value="' + esc(p.name) + '">' + esc(p.unit) + ' · ' + invMoney(p.price) + ' บาท</option>'; }).join('') + '</datalist>' +
     '<datalist id="inv-units">' + Object.keys(units).map(function(u){ return '<option value="' + esc(u) + '">'; }).join('') + '</datalist>' +
-    '<h3>ลูกค้า / สาขา</h3><div class="chips" style="margin-bottom:10px">' + INV.customers.map(function(c, i){
+    invBanner() + '<h3>ลูกค้า / สาขา</h3><div class="chips" style="margin-bottom:10px">' + INV.customers.map(function(c, i){
       var on = c.name === INV.cust.name;
       return '<span class="chip"' + (on ? ' style="border-color:var(--pri);background:var(--pri-soft)"' : '') + '><a style="cursor:pointer;text-decoration:none;color:inherit" title="' + esc(c.name) + '" onclick="invPickCust(' + i + ')">' + esc(invShort(c.name)) + '</a>' +
         '<button class="x" title="ลบออกจากรายการ" onclick="invDelCust(' + i + ')">×</button></span>';
@@ -2529,8 +2549,12 @@ function invPickName(i, v){   // เลือกชื่อจากราย�
 function invAddRow(){ INV.items.push({name:'', unit:'', qty:'', price:''}); invRenderRows(true); invPreview(); }
 function invDelRow(i){ INV.items.splice(i, 1); if (!INV.items.length) INV.items.push({name:'', unit:'', qty:'', price:''}); invRenderRows(); invPreview(); }
 function invClear(){
-  if (!confirm('ล้างรายการสินค้าทั้งหมด และเริ่มใบใหม่?')) return;
-  INV.items = [{name:'', unit:'', qty:'', price:''}]; INV.disc = ''; INV.date = invToday();
+  if (!confirm(INV.editId ? 'ปิดใบ ' + INV.editNo + ' แล้วเริ่มใบใหม่?' + (invDirty() ? '\n(สิ่งที่แก้ไว้แต่ยังไม่บันทึกจะหายไป)' : '') : 'ล้างรายการสินค้าทั้งหมด และเริ่มใบใหม่?')) return;
+  invNew();
+}
+function invNew(){
+  INV.items = [{name:'', unit:'', qty:'', price:''}]; INV.disc = ''; INV.dtype = 'baht'; INV.date = invToday();
+  INV.editId = null; INV.editNo = ''; INV.editVer = 0; INV.docCompany = null; INV.saved = '';
   invRenderForm(); invPreview();
 }
 function invPickCust(i){ var c = INV.customers[i]; INV.cust = {name:c.name, address:c.address}; invRenderForm(); invPreview(); }
@@ -2582,13 +2606,159 @@ async function invCatSave(){
   if (dup) return toast('ชื่อซ้ำ: ' + dup.name, 'bad');
   await busy(async function(){ await invPut('catalog', list); INV.catalog = list; closeModal(); invRenderForm(); invPreview(); toast('บันทึกรายการสินค้า ' + list.length + ' รายการ'); });
 }
+// ---------- บันทึก / ประวัติใบกำกับ ----------
+function invDirty(){ return invKey(invCurrentData()) !== INV.saved; }
+function invBanner(){
+  if (!INV.editId) return '<div class="inv-banner">ใบใหม่ <span class="sub">— จะได้เลขที่เมื่อกดบันทึกหรือพิมพ์</span></div>';
+  return '<div class="inv-banner edit">กำลังแก้ไขใบเลขที่ <b>' + esc(INV.editNo) + '</b>' + (INV.editVer > 1 ? ' <span class="tag-back">(แก้ไข)</span>' : '') +
+    ' <span class="sub">— กดบันทึกแล้วระบบจะเก็บฉบับเดิมไว้ในประวัติการแก้ไข</span></div>';
+}
+// บันทึกลงประวัติ: ใบใหม่ได้เลขที่ · ใบเดิมที่แก้ = เพิ่มเป็นฉบับใหม่ (ถามเหตุผล) · ไม่มีอะไรเปลี่ยน = ไม่บันทึกซ้ำ
+async function invSave(quiet){
+  var d = invCurrentData();
+  if (!d.items.length) { toast('ยังไม่มีรายการสินค้า', 'bad'); return false; }
+  if (INV.editId && !invDirty()) { if (!quiet) toast('ใบ ' + INV.editNo + ' บันทึกไว้แล้ว ไม่มีการเปลี่ยนแปลง'); return true; }
+  var note = null;
+  if (INV.editId) {
+    note = prompt('บันทึกการแก้ไขใบ ' + INV.editNo + '\nเหตุผลที่แก้ไข (ไม่บังคับ):', '');
+    if (note === null) return false;
+  }
+  var ok = false;
+  await busy(async function(){
+    var row = await q(sb.rpc('save_invoice', {p_id:INV.editId, p_data:{inv_date:d.inv_date, customer_name:d.customer_name, customer_address:d.customer_address,
+      company:d.company, items:d.items, disc_value:d.disc_value, disc_type:d.disc_type}, p_note:note}));
+    var isNew = !INV.editId;
+    INV.editId = row.id; INV.editNo = row.inv_no; INV.editVer = row.version; INV.docCompany = row.company; INV.saved = invKey(d);
+    invRenderForm(); invPreview(); ok = true;
+    toast(isNew ? 'บันทึกใบ ' + row.inv_no + ' แล้ว' : 'บันทึกการแก้ไขใบ ' + row.inv_no + ' แล้ว (ฉบับที่ ' + row.version + ')');
+  });
+  return ok;
+}
+function invShowEditor(){
+  INV.view = 'edit';
+  if ($('inv-edit')) { $('inv-edit').style.display = ''; $('inv-hist').style.display = 'none'; }
+  if ($('inv-tab-edit')) { $('inv-tab-edit').classList.add('pri'); $('inv-tab-hist').classList.remove('pri'); }
+  invFit();
+}
+var INV_HIST = [];
+async function invShowHistory(){
+  INV.view = 'hist';
+  if (!$('inv-hist')) return;
+  $('inv-edit').style.display = 'none'; $('inv-hist').style.display = '';
+  $('inv-tab-hist').classList.add('pri'); $('inv-tab-edit').classList.remove('pri');
+  $h('inv-hist').innerHTML = '<div class="card"><div class="row" style="margin-bottom:10px"><label class="f grow">ค้นหา (เลขที่ / ลูกค้า) <input id="ih-q" placeholder="เช่น IV6912 หรือ บางวัว"></label>' +
+    '<label class="f">เดือน <input type="month" id="ih-m"></label><label class="f" style="flex-direction:row;align-items:center;gap:6px;margin-top:22px"><input type="checkbox" id="ih-ed"> เฉพาะที่แก้ไข</label></div>' +
+    '<div class="tbl-wrap" id="ih-res"><p class="sub">กำลังโหลด...</p></div></div>';
+  ['ih-q', 'ih-m', 'ih-ed'].forEach(function(id){ $(id).oninput = $(id).onchange = invRenderHistory; });
+  try { INV_HIST = await q(sb.from('invoices').select('id,inv_no,inv_date,customer_name,total,version,created_by_name,created_at,updated_by_name,updated_at').order('id', {ascending:false}).limit(1000)); }
+  catch(e){ if ($('ih-res')) $h('ih-res').innerHTML = '<p class="hint">ยังไม่ได้ติดตั้งประวัติใบกำกับ — ผู้ดูแลต้องรันไฟล์ update_invoice_history.sql ใน Supabase ก่อน</p>'; return; }
+  invRenderHistory();
+}
+function invRenderHistory(){
+  if (!$('ih-res')) return;
+  var qs = $('ih-q').value.trim().toLowerCase(), m = $('ih-m').value, ed = $('ih-ed').checked;
+  var rows = INV_HIST.filter(function(r){
+    if (qs && (r.inv_no + ' ' + (r.customer_name || '')).toLowerCase().indexOf(qs) < 0) return false;
+    if (m && new Date(new Date(r.created_at).getTime() + 7 * 3600000).toISOString().slice(0, 7) !== m) return false;   // เดือนตามเวลาไทย
+    return !ed || r.version > 1;
+  });
+  var tot = rows.reduce(function(s, r){ return s + Number(r.total); }, 0);
+  $h('ih-res').innerHTML = '<table><tr><th>เลขที่</th><th>วันที่</th><th>ลูกค้า</th><th class="num">ยอดรวม</th><th>ผู้ออก</th></tr>' +
+    (rows.length ? rows.map(function(r){
+      return '<tr class="click" onclick="invOpen(' + r.id + ')"><td style="white-space:nowrap"><b>' + esc(r.inv_no) + '</b>' + (r.version > 1 ? ' <span class="tag-back">(แก้ไข)</span>' : '') + '</td>' +
+        '<td style="white-space:nowrap">' + esc(r.inv_date) + '</td><td>' + esc(invShort(r.customer_name)) + '</td><td class="num">' + invMoney(r.total) + '</td>' +
+        '<td class="sub" style="white-space:nowrap">' + esc(r.created_by_name || '') + '<br>' + esc(thDateTime(r.created_at)) + '</td></tr>';
+    }).join('') + '<tr><td colspan="3" class="num"><b>รวม ' + rows.length + ' ใบ</b></td><td class="num"><b>' + invMoney(tot) + '</b></td><td></td></tr>'
+    : '<tr><td colspan="5" class="empty">ไม่พบใบกำกับ</td></tr>') + '</table>';
+}
+function invRowData(r){
+  return {inv_no:r.inv_no, inv_date:r.inv_date, customer_name:r.customer_name, customer_address:r.customer_address, company:r.company,
+    items:r.items || [], disc_value:r.disc_value, disc_type:r.disc_type};
+}
+var INV_OPEN = null;
+async function invOpen(id){
+  var r = await q(sb.from('invoices').select('*').eq('id', id).single());
+  INV_OPEN = r;
+  openModal('<h2>ใบกำกับ ' + esc(r.inv_no) + (r.version > 1 ? ' <span class="tag-back">(แก้ไข)</span>' : '') + '</h2>' +
+    '<p class="sub" style="margin-top:-6px">ออกโดย ' + esc(r.created_by_name || '-') + ' · ' + esc(thDateTime(r.created_at)) +
+      (r.version > 1 ? '<br>แก้ไขล่าสุดโดย ' + esc(r.updated_by_name || '-') + ' · ' + esc(thDateTime(r.updated_at)) + ' · แก้ไขแล้ว ' + (r.version - 1) + ' ครั้ง' : '') + '</p>' +
+    '<div class="inv-pvw" id="io-w"><div class="inv-paper" id="io-p"><div class="ivd">' + invDocFrom(invRowData(r)) + '</div></div></div>' +
+    '<div class="row end" style="margin-top:12px">' + (r.version > 1 ? '<button class="btn" onclick="invRevisions(' + r.id + ')" style="margin-right:auto">ประวัติการแก้ไข (' + r.version + ' ฉบับ)</button>' : '') +
+    '<button class="btn" onclick="closeModal()">ปิด</button><button class="btn" onclick="invPrintDoc(invRowData(INV_OPEN))">พิมพ์</button><button class="btn pri" onclick="invEditFrom()">แก้ไขใบนี้</button></div>', true);
+  invFitBox('io-w', 'io-p');
+}
+function invFitBox(wid, pid){ setTimeout(function(){ var w = $(wid), p = $(pid); if (w && p) p.style.zoom = Math.min(1, (w.clientWidth - 2) / 794); }, 0); }
+function invEditFrom(){
+  var r = INV_OPEN; if (!r) return;
+  if (INV.editId !== r.id && invDirty() && INV.items.some(function(it){ return String(it.name || '').trim(); }) &&
+      !confirm('ใบที่กำลังกรอกอยู่' + (INV.editNo ? ' (' + INV.editNo + ')' : '') + ' ยังไม่ได้บันทึก จะถูกแทนที่ด้วยใบ ' + r.inv_no + ' ต้องการต่อหรือไม่?')) return;
+  var d = invRowData(r);
+  INV.editId = r.id; INV.editNo = r.inv_no; INV.editVer = r.version; INV.docCompany = r.company;
+  INV.date = r.inv_date || ''; INV.cust = {name:r.customer_name || '', address:r.customer_address || ''};
+  INV.items = (r.items || []).map(function(it){ return {name:it.name, unit:it.unit, qty:it.qty, price:it.price}; });
+  INV.disc = r.disc_value == null ? '' : String(Number(r.disc_value)); INV.dtype = r.disc_type || 'baht';
+  INV.saved = invKey(d);
+  closeModal(); invRenderForm(); invPreview(); invShowEditor();
+  window.scrollTo(0, 0);
+  toast('เปิดใบ ' + r.inv_no + ' เพื่อแก้ไข — แก้แล้วกดบันทึก');
+}
+var INV_REVS = [];
+async function invRevisions(id){
+  INV_REVS = await q(sb.from('invoice_revisions').select('*').eq('invoice_id', id).order('version', {ascending:false}));
+  var no = INV_OPEN ? INV_OPEN.inv_no : '';
+  openModal('<h2>ประวัติการแก้ไข ' + esc(no) + '</h2><div style="max-height:62vh;overflow:auto">' + INV_REVS.map(function(v, i){
+      var prev = INV_REVS[i + 1], ch = prev ? invDiff(prev.data, v.data) : [];
+      return '<div class="inv-rev"><div class="row" style="justify-content:space-between;align-items:baseline"><div><b>ฉบับที่ ' + v.version + '</b>' +
+        (i === 0 ? ' <span class="b b-IN">ฉบับปัจจุบัน</span>' : '') + (v.version === 1 ? ' <span class="b b-ADJUST">ต้นฉบับ</span>' : '') +
+        '<div class="sub">' + (v.version === 1 ? 'ออกโดย ' : 'แก้โดย ') + esc(v.changed_by_name || '-') + ' · ' + esc(thDateTime(v.changed_at)) + '</div></div>' +
+        '<button class="btn sm" onclick="invViewRev(' + i + ')">ดูใบฉบับนี้</button></div>' +
+        (v.version > 1 ? '<div style="margin-top:6px">เหตุผล: ' + (v.note ? esc(v.note) : '<span class="sub">ไม่ได้ระบุ</span>') + '</div>' : '') +
+        (ch.length ? '<ul class="inv-ch">' + ch.map(function(c){ return '<li>' + c + '</li>'; }).join('') + '</ul>' : '') + '</div>';
+    }).join('') + '</div><div class="row end"><button class="btn" onclick="invOpen(' + id + ')">กลับ</button><button class="btn" onclick="closeModal()">ปิด</button></div>', true);
+}
+function invViewRev(i){
+  var v = INV_REVS[i], d = Object.assign({inv_no:INV_OPEN ? INV_OPEN.inv_no : ''}, v.data);
+  openModal('<h2>' + esc(d.inv_no) + ' — ฉบับที่ ' + v.version + (i === 0 ? ' (ปัจจุบัน)' : '') + '</h2><p class="sub" style="margin-top:-6px">' +
+      (v.version === 1 ? 'ออกโดย ' : 'แก้โดย ') + esc(v.changed_by_name || '-') + ' · ' + esc(thDateTime(v.changed_at)) + '</p>' +
+    '<div class="inv-pvw" id="iv-w"><div class="inv-paper" id="iv-p"><div class="ivd">' + invDocFrom(d) + '</div></div></div>' +
+    '<div class="row end" style="margin-top:12px"><button class="btn" onclick="invRevisions(' + v.invoice_id + ')" style="margin-right:auto">กลับไปประวัติการแก้ไข</button>' +
+    '<button class="btn" onclick="invPrintDoc(Object.assign({inv_no:' + esc(JSON.stringify(d.inv_no)) + '}, INV_REVS[' + i + '].data))">พิมพ์ฉบับนี้</button><button class="btn" onclick="closeModal()">ปิด</button></div>', true);
+  invFitBox('iv-w', 'iv-p');
+}
+// สรุปสิ่งที่เปลี่ยนจากฉบับก่อนหน้า
+function invDiff(a, b){
+  var out = [], f = function(n){ return num(n); };
+  if ((a.inv_date || '') !== (b.inv_date || '')) out.push('วันที่: ' + esc(a.inv_date) + ' → <b>' + esc(b.inv_date) + '</b>');
+  if ((a.customer_name || '') !== (b.customer_name || '')) out.push('ลูกค้า: ' + esc(invShort(a.customer_name)) + ' → <b>' + esc(invShort(b.customer_name)) + '</b>');
+  if ((a.customer_address || '') !== (b.customer_address || '')) out.push('ที่อยู่ลูกค้าเปลี่ยน');
+  var ai = {}, bi = {};
+  (a.items || []).forEach(function(it){ ai[it.name] = it; }); (b.items || []).forEach(function(it){ bi[it.name] = it; });
+  (b.items || []).forEach(function(it){
+    var o = ai[it.name];
+    if (!o) { out.push('<span class="okc">+ เพิ่ม</span> ' + esc(it.name) + ' ' + f(it.qty) + ' ' + esc(it.unit) + ' × ' + invMoney(it.price)); return; }
+    var c = [];
+    if (Number(o.qty) !== Number(it.qty)) c.push('จำนวน ' + f(o.qty) + ' → <b>' + f(it.qty) + '</b>');
+    if (Number(o.price) !== Number(it.price)) c.push('ราคา ' + invMoney(o.price) + ' → <b>' + invMoney(it.price) + '</b>');
+    if ((o.unit || '') !== (it.unit || '')) c.push('หน่วย ' + esc(o.unit) + ' → <b>' + esc(it.unit) + '</b>');
+    if (c.length) out.push(esc(it.name) + ': ' + c.join(', '));
+  });
+  (a.items || []).forEach(function(it){ if (!bi[it.name]) out.push('<span class="low">− ลบ</span> ' + esc(it.name) + ' ' + f(it.qty) + ' ' + esc(it.unit)); });
+  if (Number(a.discount || 0) !== Number(b.discount || 0)) out.push('ส่วนลด: ' + invMoney(a.discount) + ' → <b>' + invMoney(b.discount) + '</b>');
+  if (Number(a.total) !== Number(b.total)) out.push('ยอดรวมทั้งสิ้น: ' + invMoney(a.total) + ' → <b>' + invMoney(b.total) + '</b>');
+  else if (out.length) out.push('ยอดรวมทั้งสิ้นเท่าเดิม ' + invMoney(b.total));
+  return out;
+}
 async function invPrint(){
   var rows = INV.items.filter(function(it){ return (it.name || '').trim(); });
   if (!rows.length) return toast('ยังไม่มีรายการสินค้า', 'bad');
+  if (!(await invSave(true))) return;   // บันทึกลงประวัติอัตโนมัติก่อนพิมพ์
+  invPrintDoc(invCurrentData());
+}
+async function invPrintDoc(d){
   try { await Promise.all(['400 14px Sarabun', '600 14px Sarabun', '700 14px Sarabun'].map(function(f){ return document.fonts.load(f, 'ใบกำกับ'); })); } catch(e){}   // โหลดฟอนต์ Sarabun ให้เสร็จก่อนจัดหน้า/พิมพ์
   var w = printWin();
-  w.document.write('<!doctype html><html><head><meta charset="utf-8"><title>ใบกำกับสินค้า ' + esc(invShort(INV.cust.name)) + ' ' + esc(INV.date) + '</title><style>' +
-    'body{margin:0;padding:16px;background:#fff;' + INV_ROOT + '}' + INV_CSS + '@page{size:A4;margin:14mm 16mm}@media print{body{padding:0}}</style></head><body>' + invDocHtml() + '</body></html>');
+  w.document.write('<!doctype html><html><head><meta charset="utf-8"><title>ใบกำกับสินค้า ' + esc(d.inv_no || '') + ' ' + esc(invShort(d.customer_name)) + '</title><style>' +
+    'body{margin:0;padding:16px;background:#fff;' + INV_ROOT + '}' + INV_CSS + '@page{size:A4;margin:14mm 16mm}@media print{body{padding:0}}</style></head><body>' + invDocFrom(d) + '</body></html>');
   w.document.close();
 }
 
